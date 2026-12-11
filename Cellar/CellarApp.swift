@@ -1105,6 +1105,18 @@ final class AppState: ObservableObject {
 }
 
 @main
+enum CellarEntryPoint {
+    @MainActor
+    static func main() {
+        let arguments = CommandLine.arguments
+        if arguments.dropFirst().first == CellarSudoAuthorization.helperArgument {
+            guard arguments.count == 3 else { exit(1) }
+            exit(CellarSudoAuthorization.runHelper(requestDirectory: arguments[2]))
+        }
+        CellarApp.main()
+    }
+}
+
 struct CellarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var appState = AppState()

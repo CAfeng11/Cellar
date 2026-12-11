@@ -3,6 +3,45 @@ import XCTest
 
 final class CellarLogicTests: XCTestCase {
     @MainActor
+    func testCaskOperationsProvideContextForGraphicalAuthorization() {
+        XCTAssertEqual(BrewCommand.install("sample", isCask: true).sudoPurpose, "安装 Cask「sample」")
+        XCTAssertEqual(BrewCommand.uninstall("sample", isCask: true).sudoPurpose, "卸载 Cask「sample」")
+        XCTAssertEqual(BrewCommand.upgrade(["--cask", "--greedy", "one", "two"]).sudoPurpose, "升级「one、two」")
+        XCTAssertNil(BrewCommand.install("sample", isCask: false).sudoPurpose)
+        XCTAssertNil(BrewCommand.uninstall("sample", isCask: false).sudoPurpose)
+        XCTAssertNil(BrewCommand.upgrade(["--formula", "sample"]).sudoPurpose)
+        XCTAssertNil(BrewCommand.checkOutdated.sudoPurpose)
+    }
+
+    @MainActor
+    func testSudoAuthorizationSynchronizesOnlyPromptState() throws {
+        let request = try CellarSudoAuthorization(purpose: "升级「sample」")
+        defer { request.finish() }
+        let helper = try XCTUnwrap(request.environment["SUDO_ASKPASS"])
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: helper))
+        XCTAssertEqual(URL(fileURLWithPath: helper).deletingLastPathComponent(), request.state.deletingLastPathComponent())
+        XCTAssertEqual(try String(contentsOf: request.state.deletingLastPathComponent().appendingPathComponent("purpose"), encoding: .utf8), "升级「sample」")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: request.state.path)[.posixPermissions] as? Int, 0o600)
+        XCTAssertFalse(request.isWaiting)
+        XCTAssertFalse(request.wasCancelled)
+        XCTAssertNil(request.lastPromptEnd)
+
+        let state = try FileHandle(forUpdating: request.state)
+        XCTAssertEqual(flock(state.fileDescriptor, LOCK_EX | LOCK_NB), 0)
+        XCTAssertTrue(request.isWaiting)
+        try state.write(contentsOf: Data([1]))
+        var promptEnd: UInt64 = 7_500_000_000
+        try state.write(contentsOf: withUnsafeBytes(of: &promptEnd) { Data($0) })
+        try state.close()
+
+        XCTAssertFalse(request.isWaiting)
+        XCTAssertTrue(request.wasCancelled)
+        XCTAssertEqual(request.lastPromptEnd, 7.5)
+        request.finish()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: request.state.path))
+    }
+
+    @MainActor
     func testPackageNameFilterTreatsWhitespaceAsEmptyAndTrimsSearchTerms() {
         let names = ["git", "ca-certificates", "visual-studio-code"]
 
@@ -307,10 +346,10 @@ final class CellarLogicTests: XCTestCase {
         XCTAssertFalse(growth.uncertainActivity)
         XCTAssertTrue(monitor.summary().detailText.contains("打开文件关联"))
         var state = HomebrewStreamIdleTimeoutState()
-        let now = Date(timeIntervalSince1970: 1_000)
+        let now = TimeInterval(1_000)
         XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 300, timeoutSeconds: 180, sample: growth, now: now, state: &state), .continueWaiting)
-        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 315, timeoutSeconds: 180, sample: nil, now: now.addingTimeInterval(15), state: &state), .continueWaiting)
-        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 480, timeoutSeconds: 180, sample: nil, now: now.addingTimeInterval(180), state: &state), .terminate)
+        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 315, timeoutSeconds: 180, sample: nil, now: now + 15, state: &state), .continueWaiting)
+        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 480, timeoutSeconds: 180, sample: nil, now: now + 180, state: &state), .terminate)
     }
 
     @MainActor
@@ -337,9 +376,9 @@ final class CellarLogicTests: XCTestCase {
         XCTAssertFalse(growth.trustedByteGrowth)
         XCTAssertTrue(growth.uncertainActivity)
         var state = HomebrewStreamIdleTimeoutState()
-        let now = Date(timeIntervalSince1970: 2_000)
+        let now = TimeInterval(2_000)
         XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 180, timeoutSeconds: 180, sample: growth, now: now, state: &state), .continueWaiting)
-        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 196, timeoutSeconds: 180, sample: growth, now: now.addingTimeInterval(16), state: &state), .terminate)
+        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 196, timeoutSeconds: 180, sample: growth, now: now + 16, state: &state), .terminate)
     }
 
     @MainActor
@@ -1085,6 +1124,20 @@ final class CellarLogicTests: XCTestCase {
         XCTAssertTrue(summary.summaryText.contains("失败后复核失败"))
     }
 
+    func testDownloadTimeoutCountsOnlyAwakeTimeAndRechecksNewOutput() {
+        let context = StreamContext(startedAt: 1_000)
+        XCTAssertEqual(context.idleSeconds(now: 1_179), 179)
+        // Uptime is unchanged when the system wakes, regardless of time spent asleep.
+        XCTAssertFalse(context.markTimedOut(command: "brew upgrade", seconds: 180, observedAt: 1_179))
+        XCTAssertTrue(context.markTimedOut(command: "brew upgrade", seconds: 180, observedAt: 1_180))
+
+        let resumed = StreamContext(startedAt: 2_000)
+        XCTAssertEqual(resumed.idleSeconds(now: 2_180), 180)
+        resumed.markOutput(at: 2_181)
+        XCTAssertFalse(resumed.markTimedOut(command: "brew upgrade", seconds: 180, observedAt: 2_180))
+    }
+
+    @MainActor
     func testDownloadIdleTimeoutStartsSamplingBeforeIdleThreshold() {
         XCTAssertEqual(
             HomebrewStreamIdleTimeoutPolicy.initialTimerDelay(idleTimeoutSeconds: 180, hasDownloadMonitor: true),
@@ -1095,7 +1148,7 @@ final class CellarLogicTests: XCTestCase {
             180
         )
         var state = HomebrewStreamIdleTimeoutState()
-        let now = Date(timeIntervalSince1970: 1_000)
+        let now = TimeInterval(1_000)
         let trustedSample = HomebrewDownloadEvidenceSample(trustedDiscovery: true, trustedByteGrowth: false, uncertainActivity: false, message: nil)
         XCTAssertEqual(
             HomebrewStreamIdleTimeoutPolicy.decision(
@@ -1112,7 +1165,7 @@ final class CellarLogicTests: XCTestCase {
                 idleSeconds: 196,
                 timeoutSeconds: 180,
                 sample: nil,
-                now: now.addingTimeInterval(16),
+                now: now + 16,
                 state: &state
             ),
             .terminate
@@ -1121,7 +1174,7 @@ final class CellarLogicTests: XCTestCase {
 
     func testDownloadIdleTimeoutGivesBoundaryTargetFileObservationWindow() {
         var state = HomebrewStreamIdleTimeoutState()
-        let now = Date(timeIntervalSince1970: 2_000)
+        let now = TimeInterval(2_000)
         let newTargetFile = HomebrewDownloadEvidenceSample(trustedDiscovery: true, trustedByteGrowth: false, uncertainActivity: false, message: "发现 pandoc.incomplete")
 
         XCTAssertEqual(
@@ -1139,7 +1192,7 @@ final class CellarLogicTests: XCTestCase {
                 idleSeconds: 190,
                 timeoutSeconds: 180,
                 sample: nil,
-                now: now.addingTimeInterval(10),
+                now: now + 10,
                 state: &state
             ),
             .continueWaiting
@@ -1149,7 +1202,7 @@ final class CellarLogicTests: XCTestCase {
                 idleSeconds: 196,
                 timeoutSeconds: 180,
                 sample: nil,
-                now: now.addingTimeInterval(16),
+                now: now + 16,
                 state: &state
             ),
             .terminate
@@ -1158,7 +1211,7 @@ final class CellarLogicTests: XCTestCase {
 
     func testDownloadIdleTimeoutDoesNotLetUnscopedGrowthExtendForever() {
         var state = HomebrewStreamIdleTimeoutState()
-        let now = Date(timeIntervalSince1970: 3_000)
+        let now = TimeInterval(3_000)
         let unscoped = HomebrewDownloadEvidenceSample(trustedDiscovery: false, trustedByteGrowth: false, uncertainActivity: true, message: "发现 dependency.incomplete")
 
         XCTAssertEqual(
@@ -1176,7 +1229,7 @@ final class CellarLogicTests: XCTestCase {
                 idleSeconds: 190,
                 timeoutSeconds: 180,
                 sample: nil,
-                now: now.addingTimeInterval(10),
+                now: now + 10,
                 state: &state
             ),
             .continueWaiting
@@ -1186,7 +1239,7 @@ final class CellarLogicTests: XCTestCase {
                 idleSeconds: 196,
                 timeoutSeconds: 180,
                 sample: unscoped,
-                now: now.addingTimeInterval(16),
+                now: now + 16,
                 state: &state
             ),
             .terminate
@@ -1195,7 +1248,7 @@ final class CellarLogicTests: XCTestCase {
 
     func testDownloadIdleTimeoutExtendsWhenBoundaryTargetFileGrows() {
         var state = HomebrewStreamIdleTimeoutState()
-        let now = Date(timeIntervalSince1970: 4_000)
+        let now = TimeInterval(4_000)
         let trusted = HomebrewDownloadEvidenceSample(trustedDiscovery: false, trustedByteGrowth: true, uncertainActivity: false, message: nil)
 
         XCTAssertEqual(
@@ -1203,19 +1256,19 @@ final class CellarLogicTests: XCTestCase {
             .continueWaiting
         )
         XCTAssertEqual(
-            HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 196, timeoutSeconds: 180, sample: trusted, now: now.addingTimeInterval(16), state: &state),
+            HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 196, timeoutSeconds: 180, sample: trusted, now: now + 16, state: &state),
             .continueWaiting
         )
         XCTAssertEqual(
-            HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 210, timeoutSeconds: 180, sample: nil, now: now.addingTimeInterval(30), state: &state),
+            HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 210, timeoutSeconds: 180, sample: nil, now: now + 30, state: &state),
             .continueWaiting
         )
     }
 
     func testTrustedByteGrowthResetsFullIdleWindow() {
         var state = HomebrewStreamIdleTimeoutState()
-        let outputAtZero = Date(timeIntervalSince1970: 5_000)
-        let growthAt300 = outputAtZero.addingTimeInterval(300)
+        let outputAtZero = TimeInterval(5_000)
+        let growthAt300 = outputAtZero + 300
         let growth = HomebrewDownloadEvidenceSample(trustedDiscovery: false, trustedByteGrowth: true, uncertainActivity: false, message: nil)
 
         XCTAssertEqual(
@@ -1233,7 +1286,7 @@ final class CellarLogicTests: XCTestCase {
                 idleSeconds: 315,
                 timeoutSeconds: 180,
                 sample: nil,
-                now: outputAtZero.addingTimeInterval(315),
+                now: outputAtZero + 315,
                 state: &state
             ),
             .continueWaiting
@@ -1243,7 +1296,7 @@ final class CellarLogicTests: XCTestCase {
                 idleSeconds: 480,
                 timeoutSeconds: 180,
                 sample: nil,
-                now: outputAtZero.addingTimeInterval(480),
+                now: outputAtZero + 480,
                 state: &state
             ),
             .terminate
@@ -1252,21 +1305,21 @@ final class CellarLogicTests: XCTestCase {
 
     func testContinuousTrustedByteGrowthKeepsWaiting() {
         var state = HomebrewStreamIdleTimeoutState()
-        let outputAtZero = Date(timeIntervalSince1970: 6_000)
+        let outputAtZero = TimeInterval(6_000)
         let growth = HomebrewDownloadEvidenceSample(trustedDiscovery: false, trustedByteGrowth: true, uncertainActivity: false, message: nil)
 
-        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 200, timeoutSeconds: 180, sample: growth, now: outputAtZero.addingTimeInterval(200), state: &state), .continueWaiting)
-        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 360, timeoutSeconds: 180, sample: growth, now: outputAtZero.addingTimeInterval(360), state: &state), .continueWaiting)
-        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 530, timeoutSeconds: 180, sample: nil, now: outputAtZero.addingTimeInterval(530), state: &state), .continueWaiting)
+        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 200, timeoutSeconds: 180, sample: growth, now: outputAtZero + 200, state: &state), .continueWaiting)
+        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 360, timeoutSeconds: 180, sample: growth, now: outputAtZero + 360, state: &state), .continueWaiting)
+        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 530, timeoutSeconds: 180, sample: nil, now: outputAtZero + 530, state: &state), .continueWaiting)
     }
 
     func testRepeatedDiscoveryWithoutByteGrowthEventuallyTerminates() {
         var state = HomebrewStreamIdleTimeoutState()
-        let now = Date(timeIntervalSince1970: 7_000)
+        let now = TimeInterval(7_000)
         let discovery = HomebrewDownloadEvidenceSample(trustedDiscovery: true, trustedByteGrowth: false, uncertainActivity: false, message: nil)
 
         XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 180, timeoutSeconds: 180, sample: discovery, now: now, state: &state), .continueWaiting)
-        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 196, timeoutSeconds: 180, sample: discovery, now: now.addingTimeInterval(16), state: &state), .terminate)
+        XCTAssertEqual(HomebrewStreamIdleTimeoutPolicy.decision(idleSeconds: 196, timeoutSeconds: 180, sample: discovery, now: now + 16, state: &state), .terminate)
     }
 
     func testDownloadEvidenceMonitorTreatsGrowingIncompleteAsProgress() throws {

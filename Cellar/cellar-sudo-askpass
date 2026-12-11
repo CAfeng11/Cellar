@@ -1,0 +1,4 @@
+#!/bin/sh
+target=$(/usr/bin/readlink "$0") || exit 1
+export LLVM_PROFILE_FILE=/dev/null
+exec "${target%/*}/../MacOS/Cellar" --cellar-sudo-askpass "${0%/*}"

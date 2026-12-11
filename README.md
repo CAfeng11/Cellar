@@ -130,8 +130,14 @@ for the threat model and vulnerability-reporting process.
 
 ## Current source version
 
-The source tree is **Cellar 2.2.8 build 8**, available as the unnotarized
-prerelease linked above. The stable-channel download remains 2.2.3 build 2.
+The source tree is **Cellar 2.2.10 build 10**. The published preview and stable
+downloads are 2.2.8 build 8 and 2.2.3 build 2, respectively.
+
+For supported, checksum-pinned Homebrew packages, Cellar preserves partial
+downloads between attempts and verifies each complete archive before handing it
+to Homebrew. The download idle timer counts only time while macOS is awake.
+When a Cask operation requires administrator authorization, Cellar shows a secure
+password prompt and pauses the idle timer while the prompt is open.
 
 During Homebrew checks and metadata refreshes, Cellar verifies and quarantines a
 damaged Portable Ruby cache archive before retrying the command. Whitespace-only

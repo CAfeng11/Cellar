@@ -1312,11 +1312,18 @@ struct HomebrewDownloadEvidenceSample: Equatable, Sendable {
     var grew: Bool { trustedDiscovery || trustedByteGrowth }
 }
 
+enum HomebrewAwakeClock {
+    nonisolated static func now() -> TimeInterval {
+        // CLOCK_UPTIME_RAW advances only while macOS is awake.
+        TimeInterval(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000
+    }
+}
+
 struct HomebrewStreamIdleTimeoutState: Equatable, Sendable {
-    var trustedDiscoveryGraceUntil: Date?
+    var trustedDiscoveryGraceUntil: TimeInterval?
     var trustedDiscoveryDeferralCount = 0
-    var lastTrustedProgressAt: Date?
-    var unscopedGraceUntil: Date?
+    var lastTrustedProgressAt: TimeInterval?
+    var unscopedGraceUntil: TimeInterval?
     var unscopedDeferralCount = 0
 }
 
@@ -1333,7 +1340,7 @@ final class HomebrewStreamIdleTimeoutCoordinator: @unchecked Sendable {
         idleSeconds: TimeInterval,
         timeoutSeconds: TimeInterval,
         sample: HomebrewDownloadEvidenceSample?,
-        now: Date = Date()
+        now: TimeInterval = HomebrewAwakeClock.now()
     ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -1363,7 +1370,7 @@ enum HomebrewStreamIdleTimeoutPolicy {
         idleSeconds: TimeInterval,
         timeoutSeconds: TimeInterval,
         sample: HomebrewDownloadEvidenceSample?,
-        now: Date,
+        now: TimeInterval,
         state: inout HomebrewStreamIdleTimeoutState
     ) -> HomebrewStreamIdleTimeoutDecision {
         if let sample {
@@ -1373,12 +1380,12 @@ enum HomebrewStreamIdleTimeoutPolicy {
             }
             if sample.trustedDiscovery && state.trustedDiscoveryDeferralCount < maxTrustedDiscoveryObservationDeferrals {
                 state.trustedDiscoveryDeferralCount += 1
-                state.trustedDiscoveryGraceUntil = now.addingTimeInterval(trustedDiscoveryObservationWindow)
+                state.trustedDiscoveryGraceUntil = now + trustedDiscoveryObservationWindow
                 return .continueWaiting
             }
             if sample.uncertainActivity && state.unscopedDeferralCount < maxUnscopedObservationDeferrals {
                 state.unscopedDeferralCount += 1
-                state.unscopedGraceUntil = now.addingTimeInterval(unscopedObservationWindow)
+                state.unscopedGraceUntil = now + unscopedObservationWindow
                 return .continueWaiting
             }
         }
@@ -1390,7 +1397,7 @@ enum HomebrewStreamIdleTimeoutPolicy {
         }
         let effectiveIdleSeconds: TimeInterval
         if let lastTrustedProgressAt = state.lastTrustedProgressAt {
-            effectiveIdleSeconds = min(idleSeconds, now.timeIntervalSince(lastTrustedProgressAt))
+            effectiveIdleSeconds = min(idleSeconds, now - lastTrustedProgressAt)
         } else {
             effectiveIdleSeconds = idleSeconds
         }
@@ -1809,6 +1816,30 @@ enum BrewCommand: Sendable {
     var displayCommand: String {
         "brew \(args.joined(separator: " "))"
     }
+
+    nonisolated var sudoPurpose: String? {
+        switch self {
+        case .install(let name, true): return "安装 Cask「\(name)」"
+        case .uninstall(let name, true): return "卸载 Cask「\(name)」"
+        case .upgrade(let args) where !args.contains("--formula"):
+            let names = args.filter { !$0.hasPrefix("-") }
+            return names.isEmpty ? "升级 Cask" : "升级「\(names.joined(separator: "、"))」"
+        default: return nil
+        }
+    }
+
+    func excludingUnavailableDownloads(_ unavailable: Set<String>) -> BrewCommand? {
+        guard !unavailable.isEmpty else { return self }
+        switch self {
+        case .upgrade(let arguments):
+            let remaining = arguments.filter { $0.hasPrefix("-") || !unavailable.contains(String($0.split(separator: "/").last ?? "")) }
+            return remaining.contains { !$0.hasPrefix("-") } ? .upgrade(remaining) : nil
+        case .install:
+            return nil
+        default:
+            return self
+        }
+    }
 }
 
 // MARK: - 3. THREAD SAFE HELPERS
@@ -1919,40 +1950,61 @@ private final class SafeBuffer: @unchecked Sendable {
     }
 }
 
-private final class StreamContext: @unchecked Sendable {
+final class StreamContext: @unchecked Sendable {
     private var cancelled = false
     private var finished = false
-    private var lastOutputAt = Date()
+    private var lastOutputAt: TimeInterval
     private var timeoutCommand: String?
     private var timeoutSeconds: Int?
     private let lock = NSLock()
-    init() {}
+    init(startedAt: TimeInterval = HomebrewAwakeClock.now()) { lastOutputAt = startedAt }
     func markCancelled() { lock.lock(); defer { lock.unlock() }; cancelled = true }
     var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
-    func markOutput() { lock.lock(); defer { lock.unlock() }; lastOutputAt = Date() }
-    func markProgressEvidence() { lock.lock(); defer { lock.unlock() }; lastOutputAt = Date() }
+    func markOutput(at now: TimeInterval = HomebrewAwakeClock.now()) { lock.lock(); defer { lock.unlock() }; lastOutputAt = max(lastOutputAt, now) }
     func markFinished() { lock.lock(); defer { lock.unlock() }; finished = true }
-    func idleSeconds(now: Date = Date()) -> TimeInterval {
+    func idleSeconds(now: TimeInterval) -> TimeInterval {
         lock.lock(); defer { lock.unlock() }
-        return now.timeIntervalSince(lastOutputAt)
+        return max(0, now - lastOutputAt)
     }
-    func shouldTimeOut(after seconds: TimeInterval) -> Bool {
+    func markTimedOut(command: String, seconds: TimeInterval, observedAt: TimeInterval) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard !cancelled, !finished, timeoutCommand == nil else { return false }
-        return Date().timeIntervalSince(lastOutputAt) >= seconds
-    }
-    func markTimedOut(command: String, seconds: Int) {
-        lock.lock()
-        if timeoutCommand == nil {
-            timeoutCommand = command
-            timeoutSeconds = seconds
-        }
-        lock.unlock()
+        guard !finished, !cancelled, timeoutCommand == nil, observedAt - lastOutputAt >= seconds else { return false }
+        timeoutCommand = command
+        timeoutSeconds = Int(seconds.rounded())
+        return true
     }
     var timeoutError: BrewError? {
         lock.lock(); defer { lock.unlock() }
         guard let timeoutCommand, let timeoutSeconds else { return nil }
         return .timedOut(command: timeoutCommand, seconds: timeoutSeconds)
+    }
+}
+
+final class ShellProcessCompletion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if finished {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                waiter = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func finish() {
+        lock.lock()
+        finished = true
+        let continuation = waiter
+        waiter = nil
+        lock.unlock()
+        continuation?.resume()
     }
 }
 
@@ -2070,7 +2122,8 @@ struct ShellService {
     static func runSynchronous(executable: String, args: [String], environment: [String: String]? = nil, timeoutSeconds: TimeInterval? = nil, commandDisplay: String? = nil) async throws -> String {
         let container = ProcessContainer()
         return try await withTaskCancellationHandler(operation: {
-            try await withCheckedThrowingContinuation { continuation in
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
                 let p = Process(); container.set(p)
                 p.executableURL = URL(fileURLWithPath: executable); p.arguments = args
 
@@ -2136,7 +2189,13 @@ struct ShellService {
                         state.resumeOnce(continuation: continuation, result: .success(outBuffer.allDataString))
                     }
                 }
-                do { try p.run() } catch { timeoutItem?.cancel(); state.resumeOnce(continuation: continuation, result: .failure(error)) }
+                do {
+                    try p.run()
+                    if container.isCancelled { container.cancel() }
+                } catch {
+                    timeoutItem?.cancel()
+                    state.resumeOnce(continuation: continuation, result: .failure(error))
+                }
             }
         }, onCancel: { container.cancel() })
     }
@@ -2148,10 +2207,13 @@ struct ShellService {
         idleTimeoutSeconds: TimeInterval? = nil,
         commandDisplay: String? = nil,
         downloadMonitor: HomebrewDownloadEvidenceMonitor? = nil,
-        proxyState: HomebrewExplicitProxyState? = nil
+        proxyState: HomebrewExplicitProxyState? = nil,
+        completion: ShellProcessCompletion? = nil,
+        sudoPurpose: String? = nil
     ) -> ShellCommandStream {
         ShellCommandStream { continuation in
             guard !Task.isCancelled else {
+                completion?.finish()
                 continuation.finish(throwing: BrewError.cancelled)
                 return
             }
@@ -2172,6 +2234,15 @@ struct ShellService {
                     }
                 }
             }
+            let authorization: CellarSudoAuthorization?
+            do {
+                authorization = try sudoPurpose.map { try CellarSudoAuthorization(purpose: $0) }
+            } catch {
+                completion?.finish()
+                continuation.finish(throwing: error)
+                return
+            }
+            if let authorization { env.merge(authorization.environment) { _, value in value } }
             p.environment = env
 
             p.standardOutput = pipe; p.standardError = pipe
@@ -2195,8 +2266,13 @@ struct ShellService {
                 )
                 source.schedule(deadline: .now() + initialDelay, repeating: .seconds(Int(sampleInterval)))
                 source.setEventHandler {
-                    let now = Date()
+                    if authorization?.isWaiting == true {
+                        context.markOutput()
+                        return
+                    }
+                    if let ended = authorization?.lastPromptEnd { context.markOutput(at: ended) }
                     let sample = downloadMonitor?.sample()
+                    let now = HomebrewAwakeClock.now()
                     if let sample {
                         if let message = sample.message {
                             continuation.yield("\(message)\n")
@@ -2210,8 +2286,7 @@ struct ShellService {
                     ) else { return }
                     let evidence = downloadMonitor?.timeoutDetail()
                     let labeledCommand = evidence.map { "\(timeoutLabel)；下载证据：\($0)" } ?? timeoutLabel
-                    context.markTimedOut(command: labeledCommand, seconds: Int(seconds.rounded()))
-                    if p.isRunning {
+                    if p.isRunning, context.markTimedOut(command: labeledCommand, seconds: seconds, observedAt: now) {
                         p.terminate()
                         DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
                             if p.isRunning { p.interrupt() }
@@ -2226,6 +2301,7 @@ struct ShellService {
                 timeoutSource?.cancel()
                 if case .cancelled = reason {
                     context.markCancelled()
+                    authorization?.finish()
                     if p.isRunning {
                         p.terminate()
                         DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
@@ -2248,6 +2324,8 @@ struct ShellService {
             p.terminationHandler = { _ in
                 timeoutSource?.cancel()
                 context.markFinished()
+                let authorizationCancelled = authorization?.wasCancelled == true
+                authorization?.finish()
                 pipe.fileHandleForReading.readabilityHandler = nil
 
                 let tail = pipe.fileHandleForReading.availableData
@@ -2266,10 +2344,11 @@ struct ShellService {
                     continuation.yield("下载证据摘要：\(monitor.summary().detailText)\n")
                 }
                 try? pipe.fileHandleForReading.close()
+                completion?.finish()
 
                 if let timeoutError = context.timeoutError {
                     continuation.finish(throwing: timeoutError)
-                } else if context.isCancelled {
+                } else if context.isCancelled || authorizationCancelled {
                     continuation.finish(throwing: BrewError.cancelled)
                 } else if p.terminationStatus != 0 {
                     continuation.finish(throwing: BrewError.executionFailed(code: Int(p.terminationStatus), message: errBuffer.failureString))
@@ -2277,7 +2356,15 @@ struct ShellService {
                     continuation.finish()
                 }
             }
-            do { try p.run() } catch { timeoutSource?.cancel(); continuation.finish(throwing: error) }
+            do {
+                try p.run()
+                if context.isCancelled, p.isRunning { p.terminate() }
+            } catch {
+                timeoutSource?.cancel()
+                authorization?.finish()
+                completion?.finish()
+                continuation.finish(throwing: error)
+            }
         }
     }
 }
@@ -2329,8 +2416,42 @@ actor BrewService {
             idleTimeoutSeconds: streamIdleTimeout(for: cmd),
             commandDisplay: cmd.displayCommand,
             downloadMonitor: monitor,
-            proxyState: HomebrewExplicitProxyState.make(environment: environment)
+            proxyState: HomebrewExplicitProxyState.make(environment: environment),
+            sudoPurpose: cmd.sudoPurpose
         )
+    }
+
+    private func runDownloadCommand(_ command: BrewCommand, selector: String, names: [String]) -> ShellCommandStream {
+        guard let executable = try? getBrewPath() else {
+            return ShellCommandStream { $0.finish(throwing: BrewError.brewNotFound) }
+        }
+        let environment = proxyEnvironment
+        return ShellCommandStream { continuation in
+            let task = Task {
+                do {
+                    let failures = try await HomebrewArchiveDownload.prepareDownloads(
+                        executable: executable, selector: selector, names: names, environment: environment
+                    ) { continuation.yield($0 + "\n") }
+                    try Task.checkCancellation()
+                    if let runnable = command.excludingUnavailableDownloads(Set(failures.keys)) {
+                        for try await line in runStream(runnable, executable: executable, environment: environment) {
+                            continuation.yield(line)
+                        }
+                    }
+                    if failures.isEmpty {
+                        continuation.finish()
+                    } else {
+                        let details = failures.sorted { $0.key < $1.key }.map(\.value).joined(separator: "\n")
+                        continuation.finish(throwing: BrewError.executionFailed(code: 1, message: details))
+                    }
+                } catch {
+                    continuation.finish(throwing: Task.isCancelled ? BrewError.cancelled : error)
+                }
+            }
+            continuation.onTermination = { reason in
+                if case .cancelled = reason { task.cancel() }
+            }
+        }
     }
 
     private nonisolated func syncTimeout(for cmd: BrewCommand) -> TimeInterval? {
@@ -2421,7 +2542,9 @@ actor BrewService {
         for item in cItems { uniqueMap[item.name.lowercased()] = item }
         return uniqueMap.values.sorted { $0.name.lowercased() < $1.name.lowercased() }
     }
-    func install(_ name: String, isCask: Bool) async -> ShellCommandStream { await runStream(.install(name, isCask: isCask)) }
+    func install(_ name: String, isCask: Bool) async -> ShellCommandStream {
+        runDownloadCommand(.install(name, isCask: isCask), selector: isCask ? "--cask" : "--formula", names: [name])
+    }
     func exportBrewfile(to url: URL) async throws { _ = try await runSync(.bundleDump(url.path)) }
     func updateTap(onRecovery: PortableRubyRecovery.Log, onLine: PortableRubyRecovery.Log? = nil) async throws {
         let executable = try getBrewPath()
@@ -2433,7 +2556,15 @@ actor BrewService {
             try Task.checkCancellation()
         }
     }
-    func upgrade(args: [String]) async -> ShellCommandStream { await runStream(.upgrade(args)) }
+    func upgrade(args: [String]) async -> ShellCommandStream {
+        let command = BrewCommand.upgrade(args)
+        let supportedOptions = ["--cask", "--formula", "--greedy"]
+        guard args.filter({ $0.hasPrefix("-") }).allSatisfy(supportedOptions.contains) else {
+            return await runStream(command)
+        }
+        return runDownloadCommand(command, selector: args.contains("--cask") ? "--cask" : "--formula",
+                                  names: args.filter { !$0.hasPrefix("-") })
+    }
     func uninstall(_ pkg: BrewPackage) async -> ShellCommandStream { await runStream(.uninstall(pkg.name, isCask: pkg.type == .cask)) }
     func pinAction(name: String, pin: Bool) async -> ShellCommandStream { await runStream(pin ? .pin(name) : .unpin(name)) }
     func cleanup() async -> ShellCommandStream { await runStream(.cleanup) }
