@@ -24,19 +24,15 @@ Cellar 是一款原生 SwiftUI 菜单栏应用和完整窗口工作区。它不�
 
 ## 下载
 
-[**下载 Cellar 2.2.3 build 2 未签名预览版（Universal App）**](https://github.com/CAfeng11/Cellar/releases/latest/download/Cellar-macOS-unsigned.zip)
+[**下载 Cellar 2.2.10 build 10 未签名预览版（Universal App）**](https://github.com/CAfeng11/Cellar/releases/download/v2.2.10-beta.1/Cellar-macOS-unsigned.zip) · [发布说明与 SHA-256](https://github.com/CAfeng11/Cellar/releases/tag/v2.2.10-beta.1)
 
-[**Cellar 2.2.8 build 8 未公证预览版（Universal App）**](https://github.com/CAfeng11/Cellar/releases/tag/v2.2.8-beta.1)
+[Cellar 2.2.3 build 2（稳定渠道未签名预览版）](https://github.com/CAfeng11/Cellar/releases/tag/v2.2.3) · [历史预览版](https://github.com/CAfeng11/Cellar/releases)
 
 需要 macOS 14 或更高版本，以及现有 Homebrew 安装。Release 是同时支持 Apple
 Silicon 与 Intel Mac 的 Universal App。
 
-> 此稳定渠道预览版尚未经过 Developer ID 签名和 Apple 公证，macOS 会提示它来自身份不明的
-> 开发者。把 Cellar 移到“应用程序”后，按住 Control 点按 App，选择“打开”，再确认
-> “打开”。请只从本仓库下载，并核对 Release 页面提供的 SHA-256 文件。
-
-后续仍会提供签名和公证的稳定版。现在先提供未签名预览版，让没有安装 Xcode 的用户
-也能实际体验 Cellar。
+> 2.2.10 预览版以未签名、未公证形式分发，初次打开时可能被 Gatekeeper 拦截。
+> 请用发布页提供的 SHA-256 文件核对 ZIP。
 
 ## 2.2.3 build 2 更新说明
 
@@ -118,7 +114,7 @@ Cellar 面向希望使用 GUI、又不愿失去证据链的开发者和 Mac 高�
 
 ## 当前源码版本
 
-当前源码为 **Cellar 2.2.10 build 10**。公开预览版和稳定版下载分别为 2.2.8 build 8 和 2.2.3 build 2。
+当前源码为 **Cellar 2.2.10 build 10**，对应上方的未签名预览版。
 
 对于受支持且具有 SHA-256 校验值的 Homebrew 软件包，Cellar 保留下载断点，整包校验通过后再交给 Homebrew。下载无进展计时只累计 macOS 清醒时间。
 Cask 操作需要管理员权限时，Cellar 会显示安全密码输入窗口，并在等待授权期间暂停无进展计时。

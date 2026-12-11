@@ -1850,9 +1850,12 @@ private final class ExecutionState: @unchecked Sendable {
     private var _didFinalize = false
     private var _didResume = false
 
-    func checkFinalized() -> Bool {
+    func captureOutput(from handle: FileHandle, in buffer: SafeBuffer) {
         lock.lock(); defer { lock.unlock() }
-        return _didFinalize
+        // A read and its append must finish together before the termination handler drains the pipe.
+        guard !_didFinalize else { return }
+        let data = handle.availableData
+        if !data.isEmpty { buffer.append(data) }
     }
 
     func markFinalized() {
@@ -2156,16 +2159,10 @@ struct ShellService {
                 }
 
                 out.fileHandleForReading.readabilityHandler = { h in
-                    if state.checkFinalized() { return }
-                    let d = h.availableData; guard !d.isEmpty else { return }
-                    if state.checkFinalized() { return }
-                    outBuffer.append(d)
+                    state.captureOutput(from: h, in: outBuffer)
                 }
                 err.fileHandleForReading.readabilityHandler = { h in
-                    if state.checkFinalized() { return }
-                    let d = h.availableData; guard !d.isEmpty else { return }
-                    if state.checkFinalized() { return }
-                    errBuffer.append(d)
+                    state.captureOutput(from: h, in: errBuffer)
                 }
 
                 p.terminationHandler = { _ in

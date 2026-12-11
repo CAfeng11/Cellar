@@ -259,6 +259,18 @@ final class CellarLogicTests: XCTestCase {
     }
 
     @MainActor
+    func testFastSynchronousCommandsCaptureOutputBeforeReturning() async throws {
+        for index in 0..<24 {
+            let expected = "brew-directory-\(index)"
+            let args = ["-c", "printf '%s\\n' \"$1\"", "cellar-output-test", expected]
+            let output = try await ShellService.runSynchronous(executable: "/bin/sh", args: args)
+            XCTAssertEqual(output, expected)
+            let error = try await replayCommandFailure(expected, streaming: false)
+            XCTAssertEqual(error, .executionFailed(code: 1, message: expected))
+        }
+    }
+
+    @MainActor
     func testCommandStreamCancelledBeforeLaunchDoesNotRunProcess() async throws {
         let marker = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: marker) }

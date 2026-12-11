@@ -25,20 +25,15 @@ before anything is modified.
 
 ## Download
 
-[**Download Cellar 2.2.3 build 2 Unsigned Preview (Universal App)**](https://github.com/CAfeng11/Cellar/releases/latest/download/Cellar-macOS-unsigned.zip)
+[**Download Cellar 2.2.10 build 10 Unsigned Preview (Universal App)**](https://github.com/CAfeng11/Cellar/releases/download/v2.2.10-beta.1/Cellar-macOS-unsigned.zip) · [Release notes and SHA-256](https://github.com/CAfeng11/Cellar/releases/tag/v2.2.10-beta.1)
 
-[**Cellar 2.2.8 build 8 Unnotarized Preview (Universal App)**](https://github.com/CAfeng11/Cellar/releases/tag/v2.2.8-beta.1)
+[Cellar 2.2.3 build 2 (stable-channel unsigned preview)](https://github.com/CAfeng11/Cellar/releases/tag/v2.2.3) · [Previous previews](https://github.com/CAfeng11/Cellar/releases)
 
 Requirements: macOS 14 or newer and an existing Homebrew installation. The release
 is a Universal app for Apple Silicon and Intel Macs.
 
-> This stable-channel preview is not Developer ID signed or notarized. macOS will identify it as coming
-> from an unidentified developer. After moving Cellar to Applications, Control-click
-> the app and choose **Open**, then confirm **Open**. Only download it from this
-> repository and verify the SHA-256 file on the release page.
-
-A signed and notarized stable build is planned. This unsigned preview is provided now
-so people can evaluate Cellar without installing Xcode.
+> The 2.2.10 preview is distributed without Developer ID signing or Apple notarization.
+> Gatekeeper may block it on first launch. Verify the ZIP against the SHA-256 file on the release page.
 
 ## What's new in 2.2.3 build 2
 
@@ -130,8 +125,7 @@ for the threat model and vulnerability-reporting process.
 
 ## Current source version
 
-The source tree is **Cellar 2.2.10 build 10**. The published preview and stable
-downloads are 2.2.8 build 8 and 2.2.3 build 2, respectively.
+The source tree is **Cellar 2.2.10 build 10**, matching the unsigned preview above.
 
 For supported, checksum-pinned Homebrew packages, Cellar preserves partial
 downloads between attempts and verifies each complete archive before handing it
